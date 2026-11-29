@@ -41,6 +41,13 @@ const ICONS = {
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
+  files: '<path d="M15.5 2H8.6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h9.8a2 2 0 0 0 2-2V6.5z"/><path d="M15 2v5h5"/><path d="M3 7.6v12.8A1.6 1.6 0 0 0 4.6 22h9.8"/>',
+  folderPlus: '<path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  move: '<path d="M2 12h14M12 8l4 4-4 4"/><path d="M15 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  fileText: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
   sparkles: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.7 1.9L21.6 17.6l-1.9.7L19 20.2l-.7-1.9L16.4 17.6l1.9-.7z"/>',
 };
 const svg = (n) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[n] || ''}</svg>`;
@@ -116,6 +123,7 @@ function showLogin() {
   setTimeout(() => $('#pw').focus(), 50);
 }
 function logout() {
+  if (typeof FM !== 'undefined' && FM.open) closeFiles(true);
   fetch('/api/logout', { method: 'POST' }).catch(() => {});
   S.token = null;
   S.current = null;
@@ -203,6 +211,7 @@ function updateListTitle() {
 }
 
 function setFilter(type, value) {
+  if (FM.open) closeFiles();
   S.filter = { type, value: value || null };
   renderSidebar();
   updateListTitle();
@@ -444,6 +453,7 @@ async function save(opts = {}) {
 }
 
 async function newNote() {
+  if (FM.open) closeFiles();
   await save();
   try {
     const f = S.filter;
@@ -782,6 +792,697 @@ const CMDS = {
   upload: () => pickFiles(),
 };
 
+/* ================= 文件管理 ================= */
+const FM = {
+  open: false,
+  folder: '',
+  q: '',
+  type: '',
+  sort: localStorage.getItem('fmSort') || 'date',
+  files: [],
+  folders: [],
+  total: { count: 0, size: 0 },
+  deep: false,
+  storage: null,
+  sel: new Set(),
+  ups: [],
+  seq: 0,
+  pv: null,
+  menu: null,
+};
+const fileUrl = (key) => '/api/files/' + key;
+const baseName = (p) => String(p || '').split('/').pop();
+const parentOf = (p) => String(p || '').split('/').slice(0, -1).join('/');
+const joinPath = (a, b) => [a, b].filter(Boolean).join('/');
+const inTree = (p, root) => p === root || p.startsWith(root + '/');
+function fmtSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  const u = ['KB', 'MB', 'GB', 'TB'];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return (n >= 100 ? Math.round(n) : n.toFixed(1).replace(/\.0$/, '')) + ' ' + u[i];
+}
+function fileKind(f) {
+  if (f.kind) return f.kind;
+  const t = f.type || '';
+  if (t.startsWith('image/')) return 'image';
+  if (t.startsWith('video/')) return 'video';
+  if (t.startsWith('audio/')) return 'audio';
+  return 'other';
+}
+const KIND_ICON = { image: 'image', video: 'video', audio: 'music', doc: 'fileText', other: 'file' };
+const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name || '');
+const isText = (f) => /^text\//.test(f.type || '') || /^application\/(json|xml|javascript|x-yaml|yaml)/.test(f.type || '')
+  || /\.(txt|md|markdown|csv|tsv|json|ya?ml|xml|log|ini|conf|js|ts|css|html?|py|sh|sql)$/i.test(f.name || '');
+
+function copyText(text, msg = '已複製') {
+  const done = () => toast(msg);
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallback());
+  } else fallback();
+  function fallback() {
+    const t = document.createElement('textarea');
+    t.value = text;
+    t.style.cssText = 'position:fixed;opacity:0;top:0;left:0';
+    document.body.appendChild(t);
+    t.select();
+    try { document.execCommand('copy'); done(); } catch { toast('複製失敗'); }
+    t.remove();
+  }
+}
+
+/* ---- 開關 ---- */
+async function openFiles() {
+  closeDrawer();
+  if (FM.open) { loadFiles(); return; }
+  await save();
+  FM.open = true;
+  app.classList.add('files-mode');
+  $('#files').classList.remove('hidden');
+  $('#filesBtn').classList.add('active');
+  // 手機上系統返回鍵 / 手勢回到筆記;桌面上瀏覽器返回也能回到筆記
+  history.pushState({ files: true }, '');
+  renderFiles();
+  loadFiles();
+}
+function closeFiles(fromPop = false) {
+  if (!FM.open) return;
+  FM.open = false;
+  closeFmMenu();
+  closePreview();
+  closePicker(null);
+  app.classList.remove('files-mode');
+  $('#files').classList.add('hidden');
+  $('#filesBtn').classList.remove('active');
+  if (!fromPop && history.state && history.state.files) history.back();
+}
+// 從文件跳到引用它的筆記
+async function jumpToNote(id) {
+  closePreview();
+  const mobile = isMobile();
+  if (mobile && history.state && history.state.files) {
+    // 把「文件管理」這一層換成「編輯器」,返回時回到筆記列表
+    history.replaceState({ editor: true }, '');
+    closeFiles(true);
+    app.classList.add('show-editor');
+  } else {
+    closeFiles();
+  }
+  await openNote(id);
+  if (mobile && (!S.current || S.current.id !== id)) app.classList.remove('show-editor');
+}
+
+/* ---- 載入 ---- */
+async function loadFiles() {
+  const p = new URLSearchParams({ folder: FM.folder });
+  if (FM.q) p.set('q', FM.q);
+  if (FM.type) p.set('type', FM.type);
+  const seq = ++FM.seq;
+  $('#fmList').classList.add('loading');
+  try {
+    const d = await api('/uploads?' + p);
+    if (seq !== FM.seq) return;
+    Object.assign(FM, { files: d.files, folders: d.folders, total: d.total, deep: d.deep, storage: d.storage });
+    const keys = new Set(FM.files.map((f) => f.key));
+    FM.sel.forEach((k) => { if (!keys.has(k)) FM.sel.delete(k); });
+    renderFiles();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    if (seq === FM.seq) $('#fmList').classList.remove('loading');
+  }
+}
+const loadFilesSoon = debounce(() => { if (FM.open) loadFiles(); }, 400);
+
+/* ---- 文件夾樹 ---- */
+function allFolders() {
+  const set = new Set();
+  FM.folders.forEach((f) => {
+    const parts = f.path.split('/');
+    parts.forEach((_, i) => set.add(parts.slice(0, i + 1).join('/')));
+  });
+  return [...set].sort((a, b) => a.localeCompare(b, 'zh-Hant'));
+}
+function folderStats(path) {
+  let count = 0, size = 0;
+  FM.folders.forEach((f) => { if (inTree(f.path, path)) { count += f.count; size += f.size; } });
+  return { count, size };
+}
+const childFolders = (path) => allFolders().filter((p) => parentOf(p) === path);
+
+/* ---- 渲染 ---- */
+function sortedFiles() {
+  const a = [...FM.files];
+  if (FM.sort === 'name') a.sort((x, y) => x.name.localeCompare(y.name, 'zh-Hant', { numeric: true }));
+  else if (FM.sort === 'size') a.sort((x, y) => y.size - x.size);
+  else a.sort((x, y) => new Date(y.created_at) - new Date(x.created_at));
+  return a;
+}
+function thumbHtml(f) {
+  const k = fileKind(f);
+  if (k === 'image') return `<img src="${esc(fileUrl(f.key))}" alt="" loading="lazy" decoding="async">`;
+  return `<span class="fm-ico k-${k}">${svg(KIND_ICON[k] || 'file')}</span>`;
+}
+function renderFiles() {
+  // 麵包屑
+  const parts = FM.folder ? FM.folder.split('/') : [];
+  $('#fmCrumbs').innerHTML =
+    `<button data-folder="">全部文件</button>` +
+    parts.map((p, i) => `<span class="sep">${svg('chev')}</span><button data-folder="${esc(parts.slice(0, i + 1).join('/'))}">${esc(p)}</button>`).join('') +
+    (FM.deep ? `<span class="fm-crumb-note">· ${FM.files.length} 個結果(含子文件夾)</span>` : '');
+  $('#fmTotal').textContent = FM.total.count ? `${FM.total.count} 個文件 · ${fmtSize(FM.total.size)}` : '';
+  const storageOff = FM.storage && !FM.storage.enabled;
+  $('#fmNotice').classList.toggle('hidden', !storageOff);
+  $('#fmUpload').disabled = !!storageOff;
+
+  const rows = [];
+  if (!FM.deep) {
+    childFolders(FM.folder).forEach((p) => {
+      const st = folderStats(p);
+      rows.push(`<div class="fm-row fm-folder" data-folder="${esc(p)}" tabindex="0">
+        <span class="fm-cb"></span>
+        <span class="fm-thumb"><span class="fm-ico k-folder">${svg('folder')}</span></span>
+        <span class="fm-main"><span class="fm-name">${esc(baseName(p))}</span>
+          <span class="fm-meta">${st.count ? `${st.count} 個文件 · ${fmtSize(st.size)}` : '空文件夾'}</span></span>
+        <button class="icon-btn fm-more" data-fmenu="folder" data-path="${esc(p)}" title="更多操作">${svg('more')}</button>
+      </div>`);
+    });
+  }
+  sortedFiles().forEach((f) => {
+    const on = FM.sel.has(f.key);
+    const where = FM.deep && f.folder !== FM.folder ? `<span class="fm-where">${svg('folder')}${esc(f.folder || '根目錄')}</span>` : '';
+    const ref = f.refs > 0 ? `<span class="fm-ref" title="被 ${f.refs} 篇筆記引用">${svg('link')}${f.refs}</span>` : '<span class="fm-unref">未引用</span>';
+    rows.push(`<div class="fm-row fm-file${on ? ' selected' : ''}" data-key="${esc(f.key)}" tabindex="0">
+      <label class="fm-cb" title="選擇"><input type="checkbox" data-sel="${esc(f.key)}"${on ? ' checked' : ''}></label>
+      <span class="fm-thumb">${thumbHtml(f)}</span>
+      <span class="fm-main"><span class="fm-name" title="${esc(f.name)}">${esc(f.name || '未命名')}</span>
+        <span class="fm-meta"><span>${fmtSize(f.size)}</span><span>${fmtDate(f.created_at)}</span>${where}${ref}</span></span>
+      <button class="icon-btn fm-more" data-fmenu="file" data-key="${esc(f.key)}" title="更多操作">${svg('more')}</button>
+    </div>`);
+  });
+  const empty = FM.deep ? '沒有符合條件的文件'
+    : storageOff ? '這裡還沒有文件'
+      : `這個文件夾是空的<br><button class="btn primary" data-act="fm-upload">${svg('upload')}<span>上傳文件</span></button><br><span class="muted">也可以把文件直接拖進來</span>`;
+  $('#fmList').innerHTML = rows.join('') || `<div class="fm-empty">${empty}</div>`;
+  renderSelbar();
+}
+function renderSelbar() {
+  const n = FM.sel.size;
+  $('#fmSelbar').classList.toggle('hidden', !n);
+  $('#fmSelCount').textContent = `已選 ${n} 項`;
+  const all = FM.files.length > 0 && FM.files.every((f) => FM.sel.has(f.key));
+  $('#fmSelAll').checked = all;
+  $('#fmSelAll').indeterminate = n > 0 && !all;
+}
+function toggleSel(key, on) {
+  if (on === undefined) on = !FM.sel.has(key);
+  if (on) FM.sel.add(key); else FM.sel.delete(key);
+  const row = $(`.fm-file[data-key="${CSS.escape(key)}"]`);
+  if (row) {
+    row.classList.toggle('selected', on);
+    const cb = $('input[data-sel]', row);
+    if (cb) cb.checked = on;
+  }
+  renderSelbar();
+}
+function setFolder(p) {
+  FM.folder = p;
+  FM.sel.clear();
+  if (FM.q || FM.type) {
+    FM.q = ''; FM.type = '';
+    $('#fmSearch').value = ''; $('#fmType').value = '';
+  }
+  renderFiles();
+  loadFiles();
+  $('#fmList').scrollTop = 0;
+}
+
+/* ---- 選單 ---- */
+function openFmMenu(anchor, kind, id) {
+  closeFmMenu();
+  let items;
+  if (kind === 'folder') {
+    items = [
+      ['open', 'folder', '打開'],
+      ['rename', 'pencil', '重命名'],
+      ['move', 'move', '移動到…'],
+      ['delete', 'trash', '刪除文件夾', true],
+    ];
+  } else {
+    const f = FM.files.find((x) => x.key === id);
+    if (!f) return;
+    items = [
+      ...(FM.pv === id ? [] : [['preview', 'eye', '預覽']]),
+      ['download', 'download', '下載'],
+      ['copy-link', 'link', '複製鏈接'],
+      ['copy-md', 'copy', '複製 Markdown'],
+      ['rename', 'pencil', '重命名'],
+      ['move', 'move', '移動到…'],
+      ['delete', 'trash', f.refs > 0 ? `刪除(被 ${f.refs} 篇筆記引用)` : '刪除', true],
+    ];
+  }
+  FM.menu = { kind, id };
+  const m = $('#fmMenu');
+  const title = kind === 'folder' ? baseName(id) : (FM.files.find((x) => x.key === id)?.name || '');
+  m.innerHTML = `<div class="fm-menu-title">${esc(title)}</div>` + items.map(([act, icon, label, danger]) =>
+    `<button role="menuitem" data-mact="${act}" class="${danger ? 'danger' : ''}">${svg(icon)}<span>${esc(label)}</span></button>`).join('');
+  m.classList.remove('hidden');
+  if (isMobile()) {
+    m.classList.add('sheet');
+    m.style.left = m.style.top = '';
+  } else {
+    m.classList.remove('sheet');
+    const r = anchor.getBoundingClientRect();
+    const mw = m.offsetWidth, mh = m.offsetHeight;
+    let left = Math.min(r.right - mw, innerWidth - mw - 8);
+    let top = r.bottom + 4;
+    if (top + mh > innerHeight - 8) top = Math.max(8, r.top - mh - 4);
+    m.style.left = Math.max(8, left) + 'px';
+    m.style.top = top + 'px';
+  }
+  const first = $('button', m);
+  if (first) first.focus({ preventScroll: true });
+}
+function closeFmMenu() {
+  FM.menu = null;
+  $('#fmMenu').classList.add('hidden');
+}
+async function fmMenuAction(act) {
+  const { kind, id } = FM.menu || {};
+  closeFmMenu();
+  if (!kind) return;
+  if (kind === 'folder') {
+    if (act === 'open') setFolder(id);
+    else if (act === 'rename') renameFolder(id);
+    else if (act === 'move') moveFolder(id);
+    else if (act === 'delete') deleteFolder(id);
+    return;
+  }
+  const f = FM.files.find((x) => x.key === id);
+  if (!f) return;
+  if (act === 'preview') openPreview(id);
+  else if (act === 'download') downloadFile(f);
+  else if (act === 'copy-link') copyText(location.origin + fileUrl(f.key), '已複製鏈接(需登入才能打開)');
+  else if (act === 'copy-md') copyText(mdFor(f, fileUrl(f.key)).trim(), '已複製 Markdown,可貼到筆記中');
+  else if (act === 'rename') renameFile(f);
+  else if (act === 'move') moveFiles([f.key]);
+  else if (act === 'delete') deleteFiles([f.key]);
+}
+
+/* ---- 操作 ---- */
+function downloadFile(f) {
+  const a = document.createElement('a');
+  a.href = fileUrl(f.key) + '?download=1';
+  a.download = f.name || '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+async function renameFile(f) {
+  const name = prompt('重命名文件(只改顯示名稱,筆記中的鏈接不受影響)', f.name);
+  if (name === null || !name.trim() || name.trim() === f.name) return;
+  try {
+    const { file } = await api('/uploads/rename', { method: 'PUT', body: { key: f.key, name: name.trim() } });
+    Object.assign(f, { name: file.name });
+    renderFiles();
+    if (FM.pv === f.key) $('#fmPvName').textContent = file.name;
+    toast('已重命名');
+  } catch (e) { toast(e.message); }
+}
+async function moveFiles(keys) {
+  if (!keys.length) return;
+  const cur = keys.length === 1 ? FM.files.find((f) => f.key === keys[0])?.folder ?? FM.folder : null;
+  const dest = await pickFolder({ title: keys.length > 1 ? `移動 ${keys.length} 個文件到…` : '移動到…', current: cur });
+  if (dest === null || dest === cur) return;
+  try {
+    const r = await api('/uploads/move', { method: 'POST', body: { keys, folder: dest } });
+    keys.forEach((k) => FM.sel.delete(k));
+    toast(`已移動 ${r.moved} 個文件到「${dest || '根目錄'}」`);
+    if (FM.pv && keys.includes(FM.pv)) closePreview();
+    loadFiles();
+  } catch (e) { toast(e.message); }
+}
+async function deleteFiles(keys) {
+  if (!keys.length) return;
+  const list = keys.map((k) => FM.files.find((f) => f.key === k)).filter(Boolean);
+  const used = list.filter((f) => f.refs > 0);
+  let msg = keys.length === 1 ? `刪除「${list[0]?.name || '文件'}」?` : `刪除選中的 ${keys.length} 個文件?`;
+  if (used.length) {
+    const n = used.reduce((s, f) => s + f.refs, 0);
+    msg += `\n\n⚠️ ${used.length === 1 && keys.length === 1 ? '這個文件' : `其中 ${used.length} 個文件`}正被筆記引用(共 ${n} 處),刪除後筆記裡的圖片 / 媒體 / 鏈接會失效。`;
+  }
+  msg += '\n\n文件會從物件儲存中永久刪除,無法撤銷。';
+  if (!confirm(msg)) return;
+  try {
+    const r = await api('/uploads/delete', { method: 'POST', body: { keys } });
+    r.keys.forEach((k) => FM.sel.delete(k));
+    if (FM.pv && r.keys.includes(FM.pv)) closePreview();
+    toast(r.failed && r.failed.length ? `已刪除 ${r.deleted} 個,${r.failed.length} 個失敗:${r.failed[0].error}` : `已刪除 ${r.deleted} 個文件`);
+    loadFiles();
+  } catch (e) { toast(e.message); }
+}
+async function newFolder(parent = FM.folder) {
+  const name = prompt(parent ? `在「${baseName(parent)}」中新建文件夾` : '新建文件夾');
+  if (name === null || !name.trim()) return null;
+  try {
+    const { path } = await api('/folders', { method: 'POST', body: { path: joinPath(parent, name.trim()) } });
+    return path;
+  } catch (e) { toast(e.message); return null; }
+}
+async function renameFolder(p) {
+  const name = prompt('重命名文件夾', baseName(p));
+  if (name === null || !name.trim() || name.trim() === baseName(p)) return;
+  await relocateFolder(p, joinPath(parentOf(p), name.trim().replace(/\//g, ' ')));
+}
+async function moveFolder(p) {
+  const dest = await pickFolder({ title: `移動「${baseName(p)}」到…`, current: parentOf(p), exclude: p });
+  if (dest === null || dest === parentOf(p)) return;
+  await relocateFolder(p, joinPath(dest, baseName(p)));
+}
+async function relocateFolder(from, to) {
+  try {
+    const { path } = await api('/folders', { method: 'PUT', body: { from, to } });
+    if (inTree(FM.folder, from)) FM.folder = path + FM.folder.slice(from.length);
+    toast('已更新文件夾');
+    loadFiles();
+  } catch (e) { toast(e.message); }
+}
+async function deleteFolder(p) {
+  const st = folderStats(p);
+  if (st.count) { toast(`「${baseName(p)}」裡還有 ${st.count} 個文件,請先移走或刪除`); return; }
+  if (!confirm(`刪除空文件夾「${baseName(p)}」?`)) return;
+  try {
+    await api('/folders?path=' + encodeURIComponent(p), { method: 'DELETE' });
+    if (inTree(FM.folder, p)) FM.folder = parentOf(p);
+    toast('已刪除文件夾');
+    loadFiles();
+  } catch (e) { toast(e.message); }
+}
+
+/* ---- 選擇文件夾(移動用) ---- */
+let pickerResolve = null;
+const PK = { sel: '', exclude: null, current: null };
+function pickFolder({ title, current = null, exclude = null }) {
+  closePicker(null);
+  Object.assign(PK, { sel: current ?? FM.folder, current, exclude });
+  $('#fmPkTitle').textContent = title;
+  renderPicker();
+  $('#fmPicker').classList.remove('hidden');
+  return new Promise((r) => { pickerResolve = r; });
+}
+function renderPicker() {
+  const rows = ['', ...allFolders()].map((p) => {
+    const off = PK.exclude !== null && inTree(p, PK.exclude);
+    const depth = p ? p.split('/').length : 0;
+    return `<button class="fm-pk-row${PK.sel === p ? ' on' : ''}" data-pk="${esc(p)}" style="padding-left:${12 + depth * 18}px"${off ? ' disabled' : ''}>
+      ${svg(p ? 'folder' : 'inbox')}<span>${p ? esc(baseName(p)) : '根目錄(全部文件)'}</span>${PK.current === p ? '<span class="fm-pk-cur">目前位置</span>' : ''}</button>`;
+  });
+  $('#fmPkList').innerHTML = rows.join('');
+  $('#fmPkOk').disabled = PK.exclude !== null && inTree(PK.sel, PK.exclude);
+}
+function closePicker(v) {
+  $('#fmPicker').classList.add('hidden');
+  if (pickerResolve) { const r = pickerResolve; pickerResolve = null; r(v); }
+}
+
+/* ---- 預覽 ---- */
+function previewList() { return sortedFiles(); }
+async function openPreview(key) {
+  const f = FM.files.find((x) => x.key === key);
+  if (!f) return;
+  FM.pv = key;
+  $('#fmPreview').classList.remove('hidden');
+  $('#fmPvName').textContent = f.name;
+  const dl = $('#fmPvDownload');
+  dl.href = fileUrl(key) + '?download=1';
+  dl.setAttribute('download', f.name || '');
+  const list = previewList();
+  const i = list.findIndex((x) => x.key === key);
+  const media = $('#fmPvMedia');
+  const k = fileKind(f);
+  const src = fileUrl(key);
+  let inner = '';
+  if (k === 'image') inner = `<img src="${esc(src)}" alt="${esc(f.name)}">`;
+  else if (k === 'video') inner = `<video src="${esc(src)}" controls playsinline preload="metadata"></video>`;
+  else if (k === 'audio') inner = `<div class="fm-pv-audio"><span class="fm-ico k-audio">${svg('music')}</span><audio src="${esc(src)}" controls preload="metadata"></audio></div>`;
+  else if (isPdf(f)) inner = `<iframe src="${esc(src)}" title="${esc(f.name)}"></iframe>`;
+  else if (isText(f) && f.size <= 512 * 1024) inner = '<pre class="fm-pv-text">載入中…</pre>';
+  else inner = `<div class="fm-pv-none"><span class="fm-ico k-${k}">${svg(KIND_ICON[k] || 'file')}</span><p>這種文件無法直接預覽</p><a class="btn primary" href="${esc(src)}?download=1" download>${svg('download')}<span>下載</span></a></div>`;
+  media.innerHTML = inner +
+    (list.length > 1 ? `<button class="fm-pv-nav prev" data-pvnav="-1" title="上一個"${i <= 0 ? ' disabled' : ''}>${svg('back')}</button>
+      <button class="fm-pv-nav next" data-pvnav="1" title="下一個"${i >= list.length - 1 ? ' disabled' : ''}>${svg('chev')}</button>` : '');
+  if ($('.fm-pv-text', media)) {
+    fetch(src, { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(r.status))))
+      .then((t) => { if (FM.pv === key) $('.fm-pv-text', media).textContent = t; })
+      .catch(() => { if (FM.pv === key) $('.fm-pv-text', media).textContent = '無法載入文字內容,請下載查看。'; });
+  }
+  renderPvInfo(f, null);
+  try {
+    const d = await api('/uploads/info?key=' + encodeURIComponent(key));
+    if (FM.pv === key) renderPvInfo(d.file, d.notes);
+  } catch (e) {
+    if (FM.pv === key) renderPvInfo(f, []);
+  }
+}
+function renderPvInfo(f, notes) {
+  const kv = (k, v) => `<div class="fm-kv"><span>${k}</span><span>${v}</span></div>`;
+  $('#fmPvInfo').innerHTML =
+    kv('類型', esc(f.type || '未知')) + kv('大小', fmtSize(f.size)) + kv('上傳', esc(fmtFull(f.created_at))) +
+    kv('位置', `<button class="fm-link" data-gofolder="${esc(f.folder || '')}">${esc(f.folder || '根目錄')}</button>`) +
+    `<div class="fm-pv-acts">
+      <button class="btn" data-pvact="copy-md">${svg('copy')}<span>複製 Markdown</span></button>
+      <button class="btn" data-pvact="copy-link">${svg('link')}<span>複製鏈接</span></button>
+    </div>` +
+    `<h3>引用此文件的筆記</h3>` +
+    (notes === null ? '<p class="muted">載入中…</p>'
+      : notes.length ? `<div class="fm-pv-notes">${notes.map((n) =>
+        `<button class="fm-note" data-note="${n.id}">${svg('file')}<span class="t">${esc(n.title || '無標題')}</span><span class="muted">${fmtDate(n.updated_at)}</span></button>`).join('')}</div>`
+        : '<p class="muted">沒有筆記引用這個文件。</p>');
+}
+function closePreview() {
+  if (!FM.pv) return;
+  FM.pv = null;
+  $('#fmPreview').classList.add('hidden');
+  $('#fmPvMedia').innerHTML = ''; // 停止播放
+}
+function stepPreview(d) {
+  const list = previewList();
+  const i = list.findIndex((x) => x.key === FM.pv);
+  const n = list[i + d];
+  if (n) openPreview(n.key);
+}
+
+/* ---- 上傳 ---- */
+function fmPick() {
+  if (FM.storage && !FM.storage.enabled) { toast('尚未設定物件儲存,請先設定 S3_* 變量'); return; }
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.multiple = true;
+  inp.onchange = () => fmUpload([...inp.files]);
+  inp.click();
+}
+let upRaf = 0;
+function renderUploads() {
+  cancelAnimationFrame(upRaf);
+  upRaf = requestAnimationFrame(() => {
+    $('#fmUploads').innerHTML = FM.ups.map((j) => `<div class="fm-up ${j.state}">
+      <span class="fm-up-name">${esc(j.f.name)}</span>
+      <span class="fm-up-st">${j.state === 'error' ? esc(j.err) : j.state === 'done' ? '完成' : j.state === 'wait' ? '等待中' : Math.round(j.p * 100) + '%'}</span>
+      ${j.state === 'error' ? `<button class="mini" data-updismiss="${j.id}" title="關閉">${svg('x')}</button>` : ''}
+      <span class="fm-up-bar"><i style="width:${Math.round(j.p * 100)}%"></i></span>
+    </div>`).join('');
+  });
+}
+async function fmUpload(files) {
+  if (!files.length) return;
+  if (FM.storage && !FM.storage.enabled) { toast('尚未設定物件儲存'); return; }
+  const folder = FM.folder;
+  const maxMb = (FM.storage && FM.storage.maxMb) || (S.meta.storage && S.meta.storage.maxMb) || 200;
+  const jobs = files.map((f) => ({ f, id: ++upSeq, p: 0, state: 'wait', err: '' }));
+  FM.ups.push(...jobs);
+  renderUploads();
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const j = jobs[next++];
+      if (j.f.size > maxMb * 1024 * 1024) { j.state = 'error'; j.err = `超過 ${maxMb} MB 上限`; renderUploads(); continue; }
+      j.state = 'up';
+      renderUploads();
+      let up = null;
+      try {
+        up = await api('/uploads', { method: 'POST', body: { name: j.f.name, type: j.f.type, size: j.f.size, folder } });
+        await putWithProgress(up.uploadUrl, j.f, up.headers, (p) => { j.p = p; renderUploads(); });
+        j.state = 'done';
+        j.p = 1;
+      } catch (e) {
+        j.state = 'error';
+        j.err = e.status === 0 ? '直傳被瀏覽器擋住(CORS 或網絡)' : e.message;
+        if (up) api('/uploads/abort', { method: 'POST', body: { key: up.key } }).catch(() => {});
+      }
+      renderUploads();
+      loadFilesSoon();
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, worker));
+  const ok = jobs.filter((j) => j.state === 'done').length;
+  toast(ok === jobs.length ? `已上傳 ${ok} 個文件` : `已上傳 ${ok}/${jobs.length} 個文件`);
+  if (FM.open) loadFiles();
+  setTimeout(() => {
+    FM.ups = FM.ups.filter((j) => !(jobs.includes(j) && j.state === 'done'));
+    renderUploads();
+  }, 2500);
+}
+
+/* ---- 事件 ---- */
+function bindFiles() {
+  $('#filesBtn').addEventListener('click', openFiles);
+  $('#fmBack').addEventListener('click', () => closeFiles());
+  $('#fmUpload').addEventListener('click', fmPick);
+  $('#fmNewFolder').addEventListener('click', async () => { if (await newFolder()) loadFiles(); });
+  $('#fmSearch').addEventListener('input', debounce((e) => { FM.q = e.target.value.trim(); FM.sel.clear(); loadFiles(); }, 300));
+  $('#fmType').addEventListener('change', (e) => { FM.type = e.target.value; FM.sel.clear(); loadFiles(); });
+  $('#fmSort').value = FM.sort;
+  $('#fmSort').addEventListener('change', (e) => { FM.sort = e.target.value; localStorage.setItem('fmSort', FM.sort); renderFiles(); });
+  $('#fmCrumbs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-folder]');
+    if (b) setFolder(b.dataset.folder);
+  });
+
+  $('#fmList').addEventListener('click', (e) => {
+    const more = e.target.closest('[data-fmenu]');
+    if (more) {
+      e.stopPropagation();
+      if (FM.menu && FM.menu.id === (more.dataset.key || more.dataset.path)) { closeFmMenu(); return; }
+      openFmMenu(more, more.dataset.fmenu, more.dataset.key || more.dataset.path);
+      return;
+    }
+    if (e.target.closest('[data-act="fm-upload"]')) { fmPick(); return; }
+    const cb = e.target.closest('input[data-sel]');
+    if (cb) { toggleSel(cb.dataset.sel, cb.checked); return; }
+    if (e.target.closest('.fm-cb')) return;
+    const row = e.target.closest('.fm-row');
+    if (!row) return;
+    if (row.dataset.folder !== undefined) { setFolder(row.dataset.folder); return; }
+    // 已有選擇時點擊行 = 切換選擇;否則預覽
+    if (FM.sel.size) toggleSel(row.dataset.key);
+    else openPreview(row.dataset.key);
+  });
+  $('#fmList').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const row = e.target.closest('.fm-row');
+    if (!row || e.target !== row) return;
+    if (row.dataset.folder !== undefined) setFolder(row.dataset.folder); else openPreview(row.dataset.key);
+  });
+
+  $('#fmSelAll').addEventListener('change', (e) => {
+    FM.files.forEach((f) => { if (e.target.checked) FM.sel.add(f.key); else FM.sel.delete(f.key); });
+    renderFiles();
+  });
+  $('#fmSelClear').addEventListener('click', () => { FM.sel.clear(); renderFiles(); });
+  $('#fmSelMove').addEventListener('click', () => moveFiles([...FM.sel]));
+  $('#fmSelDel').addEventListener('click', () => deleteFiles([...FM.sel]));
+
+  $('#fmMenu').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mact]');
+    if (b) fmMenuAction(b.dataset.mact);
+  });
+  document.addEventListener('click', (e) => {
+    if (FM.menu && !e.target.closest('#fmMenu') && !e.target.closest('[data-fmenu]') && !e.target.closest('#fmPvMore')) closeFmMenu();
+  });
+  $('#fmUploads').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-updismiss]');
+    if (b) { FM.ups = FM.ups.filter((j) => String(j.id) !== b.dataset.updismiss); renderUploads(); }
+  });
+
+  // 預覽
+  $('#fmPvClose').addEventListener('click', closePreview);
+  $('#fmPreview').addEventListener('click', (e) => {
+    if (e.target === $('#fmPreview')) { closePreview(); return; }
+    const nav = e.target.closest('[data-pvnav]');
+    if (nav) { stepPreview(Number(nav.dataset.pvnav)); return; }
+    const note = e.target.closest('[data-note]');
+    if (note) { jumpToNote(Number(note.dataset.note)); return; }
+    const go = e.target.closest('[data-gofolder]');
+    if (go) { closePreview(); setFolder(go.dataset.gofolder); return; }
+    const act = e.target.closest('[data-pvact]');
+    if (act && FM.pv) {
+      const f = FM.files.find((x) => x.key === FM.pv);
+      if (f) { FM.menu = { kind: 'file', id: f.key }; fmMenuAction(act.dataset.pvact); }
+    }
+  });
+  $('#fmPvMore').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (FM.menu) { closeFmMenu(); return; }
+    if (FM.pv) openFmMenu(e.currentTarget, 'file', FM.pv);
+  });
+  // 手機:左右滑動切換上一個 / 下一個
+  let sx = null, sy = 0;
+  $('#fmPvMedia').addEventListener('touchstart', (e) => { const t = e.touches[0]; sx = t.clientX; sy = t.clientY; }, { passive: true });
+  $('#fmPvMedia').addEventListener('touchend', (e) => {
+    if (sx === null) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - sx, dy = t.clientY - sy;
+    sx = null;
+    if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) stepPreview(dx < 0 ? 1 : -1);
+  });
+
+  // 移動對話框
+  $('#fmPkList').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-pk]');
+    if (!b || b.disabled) return;
+    PK.sel = b.dataset.pk;
+    renderPicker();
+  });
+  $('#fmPkList').addEventListener('dblclick', (e) => {
+    const b = e.target.closest('[data-pk]');
+    if (b && !b.disabled) closePicker(b.dataset.pk);
+  });
+  $('#fmPkOk').addEventListener('click', () => closePicker(PK.sel));
+  $('#fmPkCancel').addEventListener('click', () => closePicker(null));
+  $('#fmPkClose').addEventListener('click', () => closePicker(null));
+  $('#fmPicker').addEventListener('click', (e) => { if (e.target === $('#fmPicker')) closePicker(null); });
+  $('#fmPkNew').addEventListener('click', async () => {
+    const parent = PK.exclude !== null && inTree(PK.sel, PK.exclude) ? '' : PK.sel;
+    const p = await newFolder(parent);
+    if (!p) return;
+    FM.folders.push({ path: p, count: 0, size: 0 });
+    PK.sel = p;
+    renderPicker();
+  });
+
+  // 拖入上傳
+  const pane = $('#files');
+  let depth = 0;
+  const hasFiles = (e) => e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+  pane.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; pane.classList.add('dragging'); });
+  pane.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  pane.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; pane.classList.remove('dragging'); } });
+  pane.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    pane.classList.remove('dragging');
+    fmUpload([...e.dataTransfer.files]);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (!FM.open) return;
+    if (e.key === 'Escape') {
+      let handled = true;
+      if (FM.menu) closeFmMenu();
+      else if (pickerResolve) closePicker(null);
+      else if (FM.pv) closePreview();
+      else if (FM.sel.size && !document.querySelector('.modal:not(.hidden), .lightbox:not(.hidden)')) { FM.sel.clear(); renderFiles(); }
+      else handled = false;
+      if (handled) e.stopImmediatePropagation();
+    } else if (FM.pv && !FM.menu && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.target.closest('input,textarea,select,video,audio')) {
+      stepPreview(e.key === 'ArrowLeft' ? -1 : 1);
+    }
+  }, true);
+}
+
 /* ================= AI 設定 (MCP) ================= */
 function aiConfigJson() {
   return JSON.stringify({
@@ -1002,6 +1703,13 @@ function bind() {
 
   // mobile back button
   window.addEventListener('popstate', () => {
+    if (FM.open && (FM.pv || FM.menu || pickerResolve)) {
+      // 先關閉預覽 / 選單 / 對話框,留在文件管理
+      closeFmMenu(); closePreview(); closePicker(null);
+      history.pushState({ files: true }, '');
+      return;
+    }
+    if (FM.open) { closeFiles(true); return; }
     if (app.classList.contains('show-editor')) closeEditor(true);
   });
 
@@ -1027,4 +1735,5 @@ hydrateIcons();
 applyTheme(document.documentElement.dataset.theme || 'light');
 if (localStorage.getItem('sideCollapsed')) app.classList.add('side-collapsed');
 bind();
+bindFiles();
 if (S.token) start(); else showLogin();
