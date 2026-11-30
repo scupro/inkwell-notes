@@ -14,6 +14,7 @@
   - 嵌入：單獨一行貼 YouTube / Bilibili / Vimeo / Spotify 鏈接自動變播放器
   - 也支持原生 `<video>` `<audio>` HTML（已用 DOMPurify 消毒，iframe 僅白名單）
 - 上傳到 S3 相容物件儲存（Neon / R2 / B2 / AWS S3…）：工具列上傳按鈕、直接貼上或拖入文件；圖片/音頻/視頻自動插入對應語法，其他文件插入下載鏈接。bucket 保持私有，讀取時需登入（cookie 鑒權後跳轉到 6 小時有效的簽名地址）
+- 文件管理：側欄「文件管理」進入，可多文件上傳（含拖入、進度）、建立/重命名/刪除文件夾、移動、重命名、刪除（被筆記引用時會先警告）、預覽（圖片/音視頻/PDF/文字）、下載、複製鏈接或 Markdown，按名稱搜索、按類型或「未引用」篩選；預覽中可查看並跳轉到引用該文件的筆記。移動與重命名只改資料庫，文件地址不變，筆記中的鏈接不會失效。移動端為全螢幕頁面，系統返回鍵回到筆記
 - GFM：表格、代碼高亮、待辦清單（閱讀模式可直接勾選）
 - 分類增刪改、標籤（Enter/逗號添加）、置頂、全文搜索
 - 密碼登入（環境變量控制），HMAC 簽名令牌
@@ -45,6 +46,7 @@
 > Netlify Functions 跑在 AWS Lambda 上，`AWS_ACCESS_KEY_ID` 等名稱被保留，所以用 `S3_*`（舊的 `NEON_S3_*` 仍可用）。
 > 上傳一律由瀏覽器用預簽名地址直傳到 bucket，不經函數中轉，所以 bucket 必須允許網站網址的 CORS。
 > Neon：Object Storage 只支援 AWS US East (Ohio / N. Virginia)、Frankfurt、Singapore 區域的項目；憑證在 Neon Console → 項目 Settings → Credentials 建立，勾選 `storage:read` 和 `storage:write`。
+> 文件管理的刪除會一併刪除 bucket 中的物件，S3 金鑰需要 `DeleteObject` 權限（Neon 為 `storage:write`）；沒有該權限時刪除會失敗並保留記錄。
 > R2：物件讀寫權限的 token 通常改不了 bucket 設定，請在 R2 後台設 CORS 並把 `S3_MANAGE_CORS` 設為 `false`。
 
 4. 重新部署。修改 `APP_PASSWORD` 或 `AUTH_SECRET` 會使所有設備登出。
@@ -101,7 +103,7 @@ schema.sql                數據表(可選)
 ```
 
 ## API
-`POST /api/login` · `GET /api/meta` · `GET/POST /api/notes` · `GET/PUT/DELETE /api/notes/:id` · `POST /api/categories` · `PUT/DELETE /api/categories/:id` · `POST /api/uploads`（返回預簽名 PUT，瀏覽器直傳 Neon，不經函數中轉）· `GET /api/files/:key` · `POST /api/logout` · `GET/POST /api/ai`、`POST /api/ai/token`(MCP 設定與權杖)· `POST /api/mcp`(MCP Streamable HTTP,獨立 Bearer 鑒權)
+`POST /api/login` · `GET /api/meta` · `GET/POST /api/notes` · `GET/PUT/DELETE /api/notes/:id` · `POST /api/categories` · `PUT/DELETE /api/categories/:id` · `POST /api/uploads`（返回預簽名 PUT，瀏覽器直傳 Neon，不經函數中轉）· `GET /api/files/:key`（加 `?download=1` 以原文件名下載）· `GET /api/uploads?folder=&q=&type=`(文件與文件夾列表,type 可為 image/video/audio/doc/other/unref)· `GET /api/uploads/info?key=` · `POST /api/uploads/move` · `PUT /api/uploads/rename` · `POST /api/uploads/delete` · `POST /api/uploads/abort` · `POST/PUT/DELETE /api/folders` · `POST /api/logout` · `GET/POST /api/ai`、`POST /api/ai/token`(MCP 設定與權杖)· `POST /api/mcp`(MCP Streamable HTTP,獨立 Bearer 鑒權)
 
 ## License
 
