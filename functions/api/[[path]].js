@@ -174,6 +174,207 @@ function newKey(name) {
   return `u/${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${crypto.randomUUID()}${ext ? '.' + ext.toLowerCase() : ''}`;
 }
 
+async function presignGet(key, disposition) {
+  const u = objectUrl(key);
+  u.searchParams.set('X-Amz-Expires', String(6 * 3600));
+  if (disposition) u.searchParams.set('response-content-disposition', disposition);
+  const signed = await aws().sign(u, { method: 'GET', aws: { signQuery: true } });
+  return signed.url;
+}
+async function deleteObject(key) {
+  const r = await aws().fetch(objectUrl(key).toString(), { method: 'DELETE' });
+  if (!r.ok && r.status !== 404) throw new Error(`刪除物件失敗(HTTP ${r.status})`);
+}
+
+/* ---------- 文件管理(列表 / 文件夾 / 移動 / 重命名 / 刪除) ----------
+   uploads.folder 存放路徑("" 為根目錄,子層用 / 分隔);file_folders 保存空文件夾。
+   移動、重命名只改資料庫,文件 key 不變,所以筆記裡的鏈接不會失效。 */
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+function cleanFolder(v) {
+  const parts = String(v ?? '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+  if (parts.some((p) => p === '.' || p === '..' || p.length > 60 || /[\u0000-\u001f]/.test(p))) {
+    throw httpError(400, '文件夾名稱無效');
+  }
+  const out = parts.join('/');
+  if (out.length > 300) throw httpError(400, '文件夾路徑過長');
+  return out;
+}
+const folderChain = (p) => {
+  const a = p ? p.split('/') : [];
+  return a.map((_, i) => a.slice(0, i + 1).join('/'));
+};
+async function ensureFolder(p) {
+  for (const f of folderChain(p)) {
+    await DB`INSERT INTO file_folders (path) VALUES (${f}) ON CONFLICT (path) DO NOTHING`;
+  }
+}
+const cleanKeys = (k) => [...new Set((Array.isArray(k) ? k : [k]).map((x) => String(x ?? '')))]
+  .filter((x) => FILE_KEY_RE.test(x)).slice(0, 500);
+const cleanFileName = (n) => String(n ?? '').replace(/[\/\\\u0000-\u001f]/g, ' ').trim().slice(0, 200);
+const FILE_KINDS = ['image', 'video', 'audio', 'doc', 'other'];
+function contentDisposition(name) {
+  const n = cleanFileName(name) || 'file';
+  const ascii = n.replace(/[^\x20-\x7e]/g, '_').replace(/["\\;]/g, '_');
+  const utf = encodeURIComponent(n).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${utf}`;
+}
+async function deleteObjects(keys) {
+  const deleted = [], failed = [];
+  for (let i = 0; i < keys.length; i += 8) {
+    await Promise.all(keys.slice(i, i + 8).map(async (k) => {
+      try { if (STORAGE_ON) await deleteObject(k); deleted.push(k); }
+      catch (e) { failed.push({ key: k, error: e.message || String(e) }); }
+    }));
+  }
+  return { deleted, failed };
+}
+
+async function handleFiles(req, url, path, method) {
+  // 文件列表:不帶 q / type 時只列當前文件夾;搜索或篩選時包含所有子文件夾
+  if (path === '/uploads' && method === 'GET') {
+    const folder = cleanFolder(url.searchParams.get('folder'));
+    const q = (url.searchParams.get('q') || '').trim();
+    const like = q ? `%${q.replace(/[\\%_]/g, '\\$&')}%` : null;
+    const t = url.searchParams.get('type') || '';
+    const kind = FILE_KINDS.includes(t) ? t : null;
+    const unref = t === 'unref';
+    const deep = !!(like || kind || unref);
+    const [files, folders, totals] = await Promise.all([
+      DB`
+        SELECT * FROM (
+          SELECT u.key, u.name, u.type, u.size::float8 AS size, u.folder, u.created_at,
+            CASE
+              WHEN u.type LIKE 'image/%' THEN 'image'
+              WHEN u.type LIKE 'video/%' THEN 'video'
+              WHEN u.type LIKE 'audio/%' THEN 'audio'
+              WHEN u.type LIKE 'text/%' OR u.type IN ('application/pdf', 'application/json', 'application/msword', 'application/rtf')
+                OR u.type LIKE 'application/vnd.openxmlformats-officedocument%' OR u.type LIKE 'application/vnd.ms-%'
+                OR u.type LIKE 'application/vnd.oasis.opendocument%' THEN 'doc'
+              ELSE 'other'
+            END AS kind,
+            (SELECT COUNT(*) FROM notes n WHERE strpos(n.content, '/api/files/' || u.key) > 0)::int AS refs
+          FROM uploads u
+          WHERE u.folder = ${folder}::text
+             OR (${deep}::boolean AND (${folder}::text = ''
+                 OR left(u.folder, length(${folder}::text) + 1) = ${folder}::text || '/'))
+        ) f
+        WHERE (${like}::text IS NULL OR f.name ILIKE ${like}::text)
+          AND (${kind}::text IS NULL OR f.kind = ${kind}::text)
+          AND (${unref}::boolean = false OR f.refs = 0)
+        ORDER BY f.created_at DESC
+        LIMIT 2000`,
+      DB`
+        SELECT p.path, COALESCE(c.count, 0)::int AS count, COALESCE(c.size, 0)::float8 AS size
+        FROM (SELECT path FROM file_folders UNION SELECT DISTINCT folder FROM uploads WHERE folder <> '') p
+        LEFT JOIN (SELECT folder, COUNT(*) AS count, SUM(size) AS size FROM uploads GROUP BY folder) c
+          ON c.folder = p.path
+        ORDER BY p.path`,
+      DB`SELECT COUNT(*)::int AS count, COALESCE(SUM(size), 0)::float8 AS size FROM uploads`,
+    ]);
+    return json({
+      folder, deep, files, folders, total: totals[0],
+      storage: { enabled: STORAGE_ON, maxMb: MAX_MB },
+    });
+  }
+
+  // 單個文件詳情 + 引用它的筆記
+  if (path === '/uploads/info' && method === 'GET') {
+    const key = String(url.searchParams.get('key') || '');
+    if (!FILE_KEY_RE.test(key)) return json({ error: '文件不存在' }, 404);
+    const [file] = await DB`
+      SELECT key, name, type, size::float8 AS size, folder, created_at FROM uploads WHERE key = ${key}`;
+    if (!file) return json({ error: '文件不存在' }, 404);
+    const notes = await DB`
+      SELECT id, title, updated_at FROM notes
+      WHERE strpos(content, ${'/api/files/' + key}::text) > 0
+      ORDER BY updated_at DESC LIMIT 100`;
+    return json({ file, notes });
+  }
+
+  // 批次移動到文件夾
+  if (path === '/uploads/move' && method === 'POST') {
+    const b = await readBody(req);
+    const keys = cleanKeys(b.keys);
+    const folder = cleanFolder(b.folder);
+    if (!keys.length) return json({ error: '沒有選擇文件' }, 400);
+    await ensureFolder(folder);
+    const rows = await DB`UPDATE uploads SET folder = ${folder} WHERE key = ANY(${keys}::text[]) RETURNING key`;
+    return json({ moved: rows.length, folder });
+  }
+
+  // 重命名(只改顯示名稱,鏈接不變)
+  if (path === '/uploads/rename' && method === 'PUT') {
+    const b = await readBody(req);
+    const key = String(b.key || '');
+    const name = cleanFileName(b.name);
+    if (!FILE_KEY_RE.test(key)) return json({ error: '文件不存在' }, 404);
+    if (!name) return json({ error: '名稱不能為空' }, 400);
+    const [file] = await DB`
+      UPDATE uploads SET name = ${name} WHERE key = ${key}
+      RETURNING key, name, type, size::float8 AS size, folder, created_at`;
+    return file ? json({ file }) : json({ error: '文件不存在' }, 404);
+  }
+
+  // 批次刪除:先刪物件儲存,成功(或本來就不存在)再刪記錄
+  if (path === '/uploads/delete' && method === 'POST') {
+    const keys = cleanKeys((await readBody(req)).keys);
+    if (!keys.length) return json({ error: '沒有選擇文件' }, 400);
+    const { deleted, failed } = await deleteObjects(keys);
+    if (deleted.length) await DB`DELETE FROM uploads WHERE key = ANY(${deleted}::text[])`;
+    return json({ deleted: deleted.length, keys: deleted, failed }, failed.length && !deleted.length ? 502 : 200);
+  }
+
+  // 上傳失敗時撤銷記錄(只處理 1 天內新建的)
+  if (path === '/uploads/abort' && method === 'POST') {
+    const key = String((await readBody(req)).key || '');
+    if (!FILE_KEY_RE.test(key)) return json({ ok: true });
+    const rows = await DB`DELETE FROM uploads WHERE key = ${key} AND created_at > now() - interval '1 day' RETURNING key`;
+    if (rows.length && STORAGE_ON) { try { await deleteObject(key); } catch { /* 物件多半不存在 */ } }
+    return json({ ok: true });
+  }
+
+  // 文件夾:新建 / 重命名或移動 / 刪除(僅限空文件夾)
+  if (path === '/folders' && method === 'POST') {
+    const p = cleanFolder((await readBody(req)).path);
+    if (!p) return json({ error: '名稱不能為空' }, 400);
+    await ensureFolder(p);
+    return json({ path: p }, 201);
+  }
+  if (path === '/folders' && method === 'PUT') {
+    const b = await readBody(req);
+    const from = cleanFolder(b.from);
+    const to = cleanFolder(b.to);
+    if (!from || !to) return json({ error: '名稱不能為空' }, 400);
+    if (from === to) return json({ path: to });
+    if (to.startsWith(from + '/')) return json({ error: '不能移動到自己的子文件夾' }, 400);
+    const exists = await DB`
+      SELECT 1 FROM file_folders WHERE path = ${to}::text OR left(path, length(${to}::text) + 1) = ${to}::text || '/'
+      UNION ALL
+      SELECT 1 FROM uploads WHERE folder = ${to}::text OR left(folder, length(${to}::text) + 1) = ${to}::text || '/'
+      LIMIT 1`;
+    if (exists.length) return json({ error: '已存在同名文件夾' }, 409);
+    await DB`
+      UPDATE uploads SET folder = ${to}::text || substr(folder, length(${from}::text) + 1)
+      WHERE folder = ${from}::text OR left(folder, length(${from}::text) + 1) = ${from}::text || '/'`;
+    await DB`
+      UPDATE file_folders SET path = ${to}::text || substr(path, length(${from}::text) + 1)
+      WHERE path = ${from}::text OR left(path, length(${from}::text) + 1) = ${from}::text || '/'`;
+    await ensureFolder(to);
+    return json({ path: to });
+  }
+  if (path === '/folders' && method === 'DELETE') {
+    const p = cleanFolder(url.searchParams.get('path'));
+    if (!p) return json({ error: '不能刪除根目錄' }, 400);
+    const [c] = await DB`
+      SELECT COUNT(*)::int AS n FROM uploads
+      WHERE folder = ${p}::text OR left(folder, length(${p}::text) + 1) = ${p}::text || '/'`;
+    if (c.n > 0) return json({ error: `文件夾內還有 ${c.n} 個文件,請先移走或刪除` }, 409);
+    await DB`DELETE FROM file_folders WHERE path = ${p}::text OR left(path, length(${p}::text) + 1) = ${p}::text || '/'`;
+    return json({ ok: true });
+  }
+  return null;
+}
+
 /* ---------- 應用設定(settings 表) ---------- */
 const SETTING_MCP_ENABLED = 'mcp_enabled';
 const SETTING_MCP_TOKEN = 'mcp_token';
@@ -633,6 +834,11 @@ function init() {
         type TEXT NOT NULL DEFAULT '',
         size BIGINT NOT NULL DEFAULT 0,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
+      await DB`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS folder TEXT NOT NULL DEFAULT ''`;
+      await DB`CREATE INDEX IF NOT EXISTS uploads_folder_idx ON uploads (folder, created_at DESC)`;
+      await DB`CREATE TABLE IF NOT EXISTS file_folders (
+        path TEXT PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now())`;
       await DB`CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL DEFAULT '',
@@ -660,8 +866,18 @@ async function handle(req) {
         return new Response('unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } });
       }
       if (!STORAGE_ON) return new Response('storage not configured', { status: 503 });
-      const target = await presign('GET', key, { expires: 6 * 3600 });
-      return new Response(null, { status: 302, headers: { location: target, 'cache-control': 'private, max-age=10800' } });
+      // ?download=1:以原文件名下載(Content-Disposition: attachment)
+      let disposition = '';
+      if (url.searchParams.has('download')) {
+        let name = key.split('/').pop();
+        if (DB) {
+          try { await init(); const [r] = await DB`SELECT name FROM uploads WHERE key = ${key}`; if (r && r.name) name = r.name; }
+          catch { /* 取不到名稱就用 key */ }
+        }
+        disposition = contentDisposition(name);
+      }
+      const target = await presignGet(key, disposition);
+      return new Response(null, { status: 302, headers: { location: target, 'cache-control': disposition ? 'no-store' : 'private, max-age=10800' } });
     }
 
     if (path === '/logout' && method === 'POST') return json({ ok: true }, 200, { 'set-cookie': fileCookie('') });
@@ -739,10 +955,18 @@ async function handle(req) {
       if (size > MAX_MB * 1024 * 1024) return json({ error: `文件超過 ${MAX_MB} MB 上限` }, 413);
       const origin = req.headers.get('origin') || url.origin;
       await ensureBucket(origin);
+      const folder = cleanFolder(b.folder);
       const key = newKey(name);
       const uploadUrl = await presign('PUT', key, { contentType: type, expires: 900 });
-      await DB`INSERT INTO uploads (key, name, type, size) VALUES (${key}, ${name}, ${type}, ${size})`;
-      return json({ key, url: `/api/files/${key}`, uploadUrl, headers: { 'Content-Type': type } }, 201);
+      await ensureFolder(folder);
+      await DB`INSERT INTO uploads (key, name, type, size, folder) VALUES (${key}, ${name}, ${type}, ${size}, ${folder})`;
+      return json({ key, url: `/api/files/${key}`, uploadUrl, headers: { 'Content-Type': type }, folder }, 201);
+    }
+
+    // 文件管理
+    {
+      const res = await handleFiles(req, url, path, method);
+      if (res) return res;
     }
 
     // 筆記列表
@@ -836,7 +1060,7 @@ async function handle(req) {
     return json({ error: 'not found' }, 404);
   } catch (e) {
     console.error(e);
-    return json({ error: e.message || 'server error' }, 500);
+    return json({ error: e.message || 'server error' }, e.status || 500);
   }
 }
 

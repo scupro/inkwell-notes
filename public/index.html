@@ -40,6 +40,7 @@
       </div>
       <nav id="nav" class="nav"></nav>
       <div class="side-bottom">
+        <button class="nav-item" id="filesBtn"><i data-i="files"></i><span class="label">文件管理</span></button>
         <button class="nav-item" id="aiBtn"><i data-i="sparkles"></i><span class="label">AI 設定</span></button>
         <button class="nav-item" id="themeBtn"></button>
         <button class="nav-item" id="logoutBtn"><i data-i="logout"></i><span class="label">登出</span></button>
@@ -128,6 +129,83 @@
         </div>
       </div>
     </main>
+
+    <!-- 文件管理(取代第二、三列) -->
+    <section id="files" class="files-pane hidden" aria-label="文件管理">
+      <header class="fm-head">
+        <button class="fm-back" id="fmBack" title="返回筆記"><i data-i="back"></i><span>筆記</span></button>
+        <h2>文件管理</h2>
+        <span class="fm-total muted" id="fmTotal"></span>
+        <button class="icon-btn" id="fmNewFolder" title="新建文件夾"><i data-i="folderPlus"></i></button>
+        <button class="btn primary fm-upload" id="fmUpload" title="上傳文件(也可直接拖入)"><i data-i="upload"></i><span>上傳</span></button>
+      </header>
+      <div class="fm-tools">
+        <label class="search fm-search"><i data-i="search"></i><input id="fmSearch" type="search" placeholder="搜索文件名" autocomplete="off"></label>
+        <select id="fmType" class="fm-select" title="類型">
+          <option value="">全部類型</option>
+          <option value="image">圖片</option>
+          <option value="video">視頻</option>
+          <option value="audio">音頻</option>
+          <option value="doc">文檔</option>
+          <option value="other">其他</option>
+          <option value="unref">未被筆記引用</option>
+        </select>
+        <select id="fmSort" class="fm-select" title="排序">
+          <option value="date">最新上傳</option>
+          <option value="name">名稱</option>
+          <option value="size">大小</option>
+        </select>
+      </div>
+      <nav class="fm-crumbs" id="fmCrumbs"></nav>
+      <div class="fm-notice hidden" id="fmNotice">尚未設定物件儲存(S3_* 環境變量),目前只能瀏覽與整理已有記錄。</div>
+      <div class="fm-uploads" id="fmUploads"></div>
+      <div class="fm-selbar hidden" id="fmSelbar">
+        <label class="fm-check"><input type="checkbox" id="fmSelAll"><span id="fmSelCount">已選 0 項</span></label>
+        <span class="fm-sel-acts">
+          <button class="btn" id="fmSelMove"><i data-i="move"></i><span>移動</span></button>
+          <button class="btn danger" id="fmSelDel"><i data-i="trash"></i><span>刪除</span></button>
+          <button class="icon-btn" id="fmSelClear" title="取消選擇"><i data-i="x"></i></button>
+        </span>
+      </div>
+      <div class="fm-list" id="fmList"></div>
+      <div class="fm-drop" id="fmDrop"><div><i data-i="upload"></i><p>放開以上傳到當前文件夾</p></div></div>
+    </section>
+  </div>
+
+  <!-- 文件操作選單 -->
+  <div id="fmMenu" class="fm-menu hidden" role="menu"></div>
+
+  <!-- 文件預覽 -->
+  <div id="fmPreview" class="modal fm-preview hidden" role="dialog" aria-modal="true" aria-labelledby="fmPvName">
+    <div class="modal-card">
+      <header class="modal-head">
+        <h2 id="fmPvName"></h2>
+        <a class="icon-btn" id="fmPvDownload" title="下載"><i data-i="download"></i></a>
+        <button class="icon-btn" id="fmPvMore" title="更多"><i data-i="more"></i></button>
+        <button class="icon-btn" id="fmPvClose" title="關閉"><i data-i="x"></i></button>
+      </header>
+      <div class="fm-pv-body">
+        <div class="fm-pv-media" id="fmPvMedia"></div>
+        <aside class="fm-pv-info" id="fmPvInfo"></aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- 選擇文件夾(移動) -->
+  <div id="fmPicker" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="fmPkTitle">
+    <div class="modal-card fm-picker-card">
+      <header class="modal-head">
+        <h2 id="fmPkTitle">移動到…</h2>
+        <button class="icon-btn" id="fmPkClose" title="關閉"><i data-i="x"></i></button>
+      </header>
+      <div class="fm-pk-list" id="fmPkList"></div>
+      <footer class="fm-pk-foot">
+        <button class="btn" id="fmPkNew"><i data-i="folderPlus"></i><span>新建文件夾</span></button>
+        <span class="flex1"></span>
+        <button class="btn" id="fmPkCancel">取消</button>
+        <button class="btn primary" id="fmPkOk">移動到這裡</button>
+      </footer>
+    </div>
   </div>
 
   <!-- AI 設定(MCP)-->
