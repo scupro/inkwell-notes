@@ -60,6 +60,16 @@
 
 > Cloudflare 版讀取的是 `context.env`,與 Netlify 版各自獨立;S3 預簽名改用 `aws4fetch`(Workers 相容)。可選環境變量 `CF_PAGES_URL` 會自動加入 bucket CORS 白名單。
 
+### Vercel
+1. **Neon**:同上,取得 Connection string(也可在 Vercel Marketplace 安裝 Neon,會自動注入 `DATABASE_URL` / `POSTGRES_URL`)。
+2. 在 Vercel「Add New → Project」匯入此倉庫,Framework Preset 選 **Other**;構建命令與輸出目錄已由 `vercel.json` 設定(輸出 `public`)。
+3. **環境變量**(Project Settings → Environment Variables):與 Netlify 相同,填 `DATABASE_URL`、`APP_PASSWORD`、`AUTH_SECRET`,上傳功能再加 `S3_*`;自訂網域請加進 `CORS_ORIGINS`。
+4. 重新部署。
+
+> Vercel 版的 `api/index.js` 直接共用 `netlify/functions/api.mjs` 的實作,只做 Node req/res 與 Web Request/Response 的轉換,所以筆記、上傳、文件管理、MCP、AI 設定與 Netlify 版完全一致;`vercel.json` 把 `/api/*` 全部改寫到這個函數。
+> 正式網址會從 `VERCEL_PROJECT_PRODUCTION_URL` 自動加入 bucket CORS 白名單;預覽部署網址會在第一次上傳時自動加入(需 `S3_MANAGE_CORS` 開啟)。未設定 `DATABASE_URL` 時會改用 `POSTGRES_URL`。
+> 函數最長執行 30 秒(`vercel.json` 的 `maxDuration`);上傳由瀏覽器直傳 bucket,不受 Vercel 4.5 MB 請求體上限影響。
+
 ## AI / MCP
 登入後在左側欄點「AI 設定」,啟用 MCP 介面並複製端點與權杖,貼到 AI 客戶端的設定即可。MCP 為 **Streamable HTTP**,端點 `POST /api/mcp`,以 `Authorization: Bearer <權杖>` 鑒權。
 
@@ -97,6 +107,8 @@ npx wrangler pages dev public --compatibility-flag=nodejs_compat
 public/                   index.html, style.css, app.js(前端)
 netlify/functions/        api.mjs(/api/* 全部接口,Netlify)
 functions/api/[[path]].js /api/* 全部接口(Cloudflare Pages,含 MCP)
+api/index.js              Vercel 入口(共用 netlify/functions/api.mjs)
+vercel.json               Vercel 設定
 wrangler.toml             Cloudflare Pages 設定
 netlify.toml              Netlify 設定
 schema.sql                數據表(可選)
