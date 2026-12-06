@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS uploads (
   size BIGINT NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 文件管理:所在文件夾("" 為根目錄,子層用 / 分隔)與空文件夾
+ALTER TABLE uploads ADD COLUMN IF NOT EXISTS folder TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS uploads_folder_idx ON uploads (folder, created_at DESC);
+CREATE TABLE IF NOT EXISTS file_folders (
+  path TEXT PRIMARY KEY,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- 應用設定(如 MCP 開關與存取權杖)
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
