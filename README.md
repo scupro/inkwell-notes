@@ -54,7 +54,7 @@
 ### Cloudflare Pages
 1. **Neon**:同上,取得 Connection string。
 2. 在 Cloudflare Dashboard → Workers & Pages → Create → Pages,連接此倉庫。
-3. **構建設定**:構建命令留空(或 `echo build`),構建輸出目錄 `public`(`wrangler.toml` 已設定)。
+3. **構建設定**:構建命令填 `npm ci`(**不可留空**:留空時 Cloudflare 會連依賴安裝一起跳過,Functions 會報 `Could not resolve "aws4fetch"`),構建輸出目錄 `public`(`wrangler.toml` 已設定)。
 4. **環境變量**(Settings → Variables and Secrets):與 Netlify 相同,填 `DATABASE_URL`、`APP_PASSWORD`、`AUTH_SECRET`,上傳功能再加 `S3_*`。
 5. 重新部署。API 由 `functions/api/[[path]].js` 提供,已內建 `nodejs_compat`(見 `wrangler.toml`),無需額外設定。
 
